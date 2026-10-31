@@ -1,0 +1,33 @@
+x-ollama-proxy: &proxy-common
+  build: .
+  image: ollama-proxy:latest
+  restart: unless-stopped
+  environment: &proxy-env
+    UPSTREAM_URL: ${UPSTREAM_URL}
+    API_KEY: ${OLLAMA_API_KEY}
+    # AUTH_HEADER: Authorization   # change if the remote uses a custom header
+    # AUTH_PREFIX: "Bearer "       # set to "" for a bare key
+    LOG_LEVEL: INFO
+
+services:
+  ollama-proxy-a:
+    <<: *proxy-common
+    container_name: ollama-proxy-a
+    ports:
+      - "11435:11434"
+    environment:
+      <<: *proxy-env
+      MODEL: ${MODEL_A}
+      KEEP_ALIVE: "30m"
+      # OPTIONS_JSON: '{"num_ctx": 8192}'
+
+  ollama-proxy-b:
+    <<: *proxy-common
+    container_name: ollama-proxy-b
+    ports:
+      - "11436:11434"
+    environment:
+      <<: *proxy-env
+      MODEL: ${MODEL_B}
+      KEEP_ALIVE: "10m"
+      # OPTIONS_JSON: '{"num_ctx": 4096, "temperature": 0.2}'
