@@ -5,7 +5,8 @@ Ollama pinning proxy.
 Accepts Ollama-native (/api/*) and OpenAI-compatible (/v1/*) requests from
 local clients, forces the model (plus optional keep_alive / options / other
 fields), adds the API key, and forwards to a remote Ollama server. Responses,
-including streamed NDJSON / SSE, are passed straight through.
+including streamed NDJSON / SSE, are passed straight through, except that
+/api/chat is translated to and from /v1/chat/completions.
 
 All configuration comes from environment variables -- see README.md.
 """
@@ -14,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.request
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
@@ -69,6 +71,9 @@ def load_config():
     model = os.environ.get("MODEL", "").strip()
     if not upstream:
         sys.exit("UPSTREAM_URL is required")
+    if upstream.endswith("/v1"):             # request paths already have it
+        upstream = upstream.removesuffix("/v1").rstrip("/")
+        log.warning("Ignoring the /v1 at the end of UPSTREAM_URL")
     if not model:
         sys.exit("MODEL is required")
 
@@ -89,6 +94,7 @@ def load_config():
         "keep_alive": _parse_keep_alive(os.environ.get("KEEP_ALIVE")),
         "options": _env_json("OPTIONS_JSON"),
         "overrides": _env_json("OVERRIDES_JSON"),
+        "translate_chat": _env_bool("TRANSLATE_OLLAMA_CHAT", True),
         "fake_model_list": _env_bool("FAKE_MODEL_LIST", True),
         "block_management": _env_bool("BLOCK_MANAGEMENT", True),
         "host": os.environ.get("LISTEN_HOST", "0.0.0.0"),
@@ -150,6 +156,178 @@ def ollama_format_refused(request):
         f"{request.scheme}://{request.host}/v1 "
         f"(/v1/chat/completions, /v1/completions, /v1/embeddings).")},
         status=403)
+
+
+# --------------------------------------------------------------------------
+# /api/chat (Ollama format) <-> /v1/chat/completions
+# --------------------------------------------------------------------------
+IMAGE_TYPES = {"iVBOR": "png", "R0lGOD": "gif", "UklGR": "webp"}  # else jpeg
+OPTION_NAMES = {"temperature": "temperature", "top_p": "top_p",
+                "top_k": "top_k", "seed": "seed", "stop": "stop",
+                "num_predict": "max_tokens"}
+
+
+def _image_part(b64):
+    kind = next((t for prefix, t in IMAGE_TYPES.items()
+                 if b64.startswith(prefix)), "jpeg")
+    return {"type": "image_url",
+            "image_url": {"url": f"data:image/{kind};base64,{b64}"}}
+
+
+def openai_messages(messages):
+    out, waiting, count = [], [], 0
+    for m in messages:
+        msg = {"role": m.get("role"), "content": m.get("content") or ""}
+        if m.get("images"):
+            msg["content"] = [{"type": "text", "text": msg["content"]},
+                              *map(_image_part, m["images"])]
+        if m.get("tool_calls"):
+            # Ollama has no call ids; results follow in the order of the calls.
+            msg["tool_calls"], waiting = [], []
+            for call in m["tool_calls"]:
+                fn = call["function"]
+                waiting.append(f"call_{count}")
+                count += 1
+                msg["tool_calls"].append({
+                    "id": waiting[-1], "type": "function", "function": {
+                        "name": fn["name"],
+                        "arguments": json.dumps(fn.get("arguments") or {})}})
+        if msg["role"] == "tool":
+            if not waiting:
+                continue        # its call was trimmed from the history
+            msg["tool_call_id"] = waiting.pop(0)
+        out.append(msg)
+    return out
+
+
+def openai_chat_request(data, cfg):
+    body = {"model": cfg["model"],
+            "messages": openai_messages(data.get("messages") or []),
+            "stream": data.get("stream") is not False}   # Ollama's default
+    if data.get("tools"):
+        body["tools"] = data["tools"]
+    fmt = data.get("format")
+    if fmt == "json":
+        body["response_format"] = {"type": "json_object"}
+    elif isinstance(fmt, dict):
+        body["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": "response", "schema": fmt}}
+    for name, value in (data.get("options") or {}).items():
+        if name == "num_predict" and value <= 0:
+            continue                         # Ollama's "no limit"
+        if name in OPTION_NAMES:
+            body[OPTION_NAMES[name]] = value
+    body.update(cfg["overrides"])
+    return body
+
+
+def ollama_reply(cfg, content="", calls=(), finish=None, usage=None):
+    """One Ollama chat object; `finish` marks the last one."""
+    message = {"role": "assistant", "content": content or ""}
+    if calls:
+        message["tool_calls"] = []
+        for fn in calls:
+            args = json.loads(fn.get("arguments") or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("tool call arguments are not an object")
+            message["tool_calls"].append(
+                {"function": {"name": fn["name"], "arguments": args}})
+    reply = {"model": cfg["model"], "message": message, "done": bool(finish),
+             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if finish:
+        usage = usage or {}
+        reply["done_reason"] = "length" if finish == "length" else "stop"
+        reply["prompt_eval_count"] = usage.get("prompt_tokens") or 0
+        reply["eval_count"] = usage.get("completion_tokens") or 0
+    return reply
+
+
+def _error_text(err):
+    """OpenAI's {"error": {"message": ...}} as the plain text Ollama uses."""
+    err = err.get("error", err) if isinstance(err, dict) else err
+    return str(err.get("message", err) if isinstance(err, dict) else err)
+
+
+async def ollama_stream(cfg, content):
+    """Turn an OpenAI event stream into Ollama chat objects."""
+    buf, calls, finish, usage = b"", {}, None, None
+    async for chunk in content.iter_any():
+        *lines, buf = (buf + chunk).split(b"\n")
+        for line in lines:
+            if line.startswith(b":"):
+                yield ollama_reply(cfg)      # still waiting; keep client alive
+            if not line.startswith(b"data:"):
+                continue
+            line = line[5:].strip()
+            if line == b"[DONE]":
+                if calls:
+                    yield ollama_reply(cfg, calls=calls.values())
+                yield ollama_reply(cfg, finish=finish or "stop", usage=usage)
+                return
+            event = json.loads(line)
+            if event.get("error"):
+                raise ValueError(_error_text(event))
+            usage = event.get("usage") or usage
+            for choice in event.get("choices") or []:
+                finish = choice.get("finish_reason") or finish
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    yield ollama_reply(cfg, delta["content"])
+                for part in delta.get("tool_calls") or []:
+                    call = calls.setdefault(part.get("index", len(calls)),
+                                            {"name": "", "arguments": ""})
+                    for key in call:
+                        call[key] += (part.get("function") or {}).get(key) or ""
+    raise ValueError("the gateway's answer was cut off")
+
+
+async def ollama_chat(request, data):
+    cfg = request.app["cfg"]
+    try:
+        body = openai_chat_request(data, cfg)
+    except (AttributeError, KeyError, TypeError) as e:
+        return web.json_response({"error": f"invalid chat request: {e!r}"},
+                                 status=400)
+    resp = None
+    try:
+        async with request.app["session"].post(
+                cfg["upstream"] + "/v1/chat/completions",
+                headers=auth_headers(cfg), json=body) as up:
+            if up.status != 200:
+                text = await up.text()
+                try:
+                    text = _error_text(json.loads(text))
+                except ValueError:
+                    pass
+                log.warning("Gateway answered %s to a translated %s",
+                            up.status, request.path)
+                return web.json_response({"error": text}, status=up.status)
+            if not body["stream"]:
+                answer = await up.json(content_type=None)
+                choice = answer["choices"][0]
+                message = choice["message"]
+                return web.json_response(ollama_reply(
+                    cfg, message.get("content"),
+                    [c["function"] for c in message.get("tool_calls") or []],
+                    choice.get("finish_reason") or "stop", answer.get("usage")))
+            resp = web.StreamResponse(
+                headers={"Content-Type": "application/x-ndjson"})
+            await resp.prepare(request)
+            async for reply in ollama_stream(cfg, up.content):
+                await resp.write(json.dumps(reply).encode() + b"\n")
+            await resp.write_eof()
+            return resp
+    except (ConnectionResetError, asyncio.CancelledError):
+        log.info("Client disconnected during %s", request.path)
+        raise
+    except (ClientError, asyncio.TimeoutError, ValueError, LookupError,
+            TypeError, AttributeError) as e:
+        log.error("Upstream error on translated %s: %r", request.path, e)
+        error = {"error": f"upstream error: {e!r}"}
+        if resp is not None and resp.prepared:
+            await resp.write(json.dumps(error).encode() + b"\n")
+            return resp
+        return web.json_response(error, status=502)
 
 
 # --------------------------------------------------------------------------
@@ -218,6 +396,9 @@ async def proxy(request):
             body = json.dumps(data).encode()
             log.info("%s %s  model %s -> %s", request.method, path,
                      requested or "(none)", cfg["model"])
+            if (path == "/api/chat" and request.method == "POST"
+                    and cfg["translate_chat"]):
+                return await ollama_chat(request, data)
 
     return await forward(request, body)
 

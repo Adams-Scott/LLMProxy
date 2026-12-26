@@ -4,6 +4,7 @@ A tiny proxy that sits between your local services and a remote, API-key-protect
 model gateway. Each instance is pinned to one model name: whatever model a client asks
 for, the request goes out with the configured name and API key. Everything else,
 including streams, `response_format` and tool calls, is passed through unchanged.
+Chat requests in Ollama's format are translated, for apps that can't use `/v1`.
 
 ## Setup
 
@@ -19,11 +20,19 @@ Point services at:
 
 Send chat only to 11435 and embeddings only to 11436: each port forces its own model name.
 
+### Home Assistant
+
+Its Ollama integration only speaks Ollama's format. Set its URL to `http://<server>:11435`, without
+`/v1`. The proxy turns `/api/chat` into `/v1/chat/completions` and the reply back again,
+including streaming, tool calls, pictures and structured output. `keep_alive`, `num_ctx` and `think` are
+dropped, so changing them in Home Assistant does nothing. Home Assistant sets no time limit on
+the answer.
+
 ## What the gateway does
 
 - **Addresses:** only `/v1/models`, `/v1/chat/completions`, `/v1/completions` and
-  `/v1/embeddings` work. Ollama-format requests (`/api/chat`, `/api/generate`, `/api/embed`, ...)
-  get a 403 that names the `/v1` address; the proxy logs the caller's IP with it.
+  `/v1/embeddings` work. The proxy translates `/api/chat` and answers `/api/tags` itself; other
+  Ollama-format requests (`/api/generate`, `/api/embed`, `/api/show`, ...) get a 403 that names the `/v1` address; the proxy logs the caller's IP with it.
 - **Waiting:** requests are handled one at a time and may be held for up to 30 minutes. Set
   client timeouts above 30 minutes and turn automatic retries off: a retry joins the
   line again. If a client gives up, the proxy drops its request upstream too.
@@ -40,7 +49,7 @@ Send chat only to 11435 and embeddings only to 11436: each port forces its own m
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `UPSTREAM_URL` | *(required)* | Gateway base URL without `/v1`, e.g. `https://ollama.example.com` |
+| `UPSTREAM_URL` | *(required)* | Gateway base URL, e.g. `https://ollama.example.com`. A `/v1` at the end is ignored |
 | `MODEL` | *(required)* | Model every request is forced to |
 | `API_KEY` | | API key sent upstream |
 | `API_KEY_FILE` | | Read the key from a file instead (Docker secrets) |
@@ -49,6 +58,7 @@ Send chat only to 11435 and embeddings only to 11436: each port forces its own m
 | `KEEP_ALIVE` | *(unset)* | Forced `keep_alive`: `30m`, `1h`, seconds, or `-1` for forever. `/api/*` only, so no effect on the current gateway |
 | `OPTIONS_JSON` | | JSON merged into `options` (proxy wins), e.g. `{"num_ctx": 8192}`. `/api/*` only, so no effect on the current gateway |
 | `OVERRIDES_JSON` | | JSON merged into the top level of every request body |
+| `TRANSLATE_OLLAMA_CHAT` | `true` | Translate `/api/chat` to `/v1/chat/completions`. Set to `false` to forward it as is to a real Ollama server |
 | `FAKE_MODEL_LIST` | `true` | `/api/tags` and `/v1/models` list only the pinned model |
 | `BLOCK_MANAGEMENT` | `true` | Return 403 for pull/push/delete/create/copy/blobs |
 | `LISTEN_PORT` | `11434` | Port inside the container |
