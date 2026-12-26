@@ -7,6 +7,7 @@ x-ollama-proxy: &proxy-common
     API_KEY: ${OLLAMA_API_KEY}
     # AUTH_HEADER: Authorization   # change if the remote uses a custom header
     # AUTH_PREFIX: "Bearer "       # set to "" for a bare key
+    READ_TIMEOUT: "1900"           # the gateway may hold a request for 30 minutes
     LOG_LEVEL: INFO
 
 services:
@@ -18,8 +19,6 @@ services:
     environment:
       <<: *proxy-env
       MODEL: ${MODEL_A}
-      KEEP_ALIVE: "30m"
-      # OPTIONS_JSON: '{"num_ctx": 8192}'
 
   ollama-proxy-b:
     <<: *proxy-common
@@ -29,5 +28,3 @@ services:
     environment:
       <<: *proxy-env
       MODEL: ${MODEL_B}
-      KEEP_ALIVE: "10m"
-      # OPTIONS_JSON: '{"num_ctx": 4096, "temperature": 0.2}'

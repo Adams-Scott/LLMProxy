@@ -94,7 +94,7 @@ def load_config():
         "host": os.environ.get("LISTEN_HOST", "0.0.0.0"),
         "port": int(os.environ.get("LISTEN_PORT", "11434")),
         "connect_timeout": float(os.environ.get("CONNECT_TIMEOUT", "10")),
-        "read_timeout": float(os.environ.get("READ_TIMEOUT", "600")),
+        "read_timeout": float(os.environ.get("READ_TIMEOUT", "1900")),
         "max_body_mb": int(os.environ.get("MAX_BODY_MB", "100")),
         "access_log": _env_bool("ACCESS_LOG", False),
     }
@@ -137,6 +137,19 @@ def rewrite_body(data, path, cfg):
 
 def _is_blocked(path):
     return any(path == p or path.startswith(p + "/") for p in BLOCKED_PATHS)
+
+
+def ollama_format_refused(request):
+    """Explain the gateway's bare 403 on /api/* (Ollama-format) requests."""
+    log.warning("Gateway refused Ollama-format %s %s from %s",
+                request.method, request.path, request.remote)
+    # Ollama clients expect "error" to be a plain string.
+    return web.json_response({"error": (
+        f"The gateway does not accept Ollama-format requests ({request.path}). "
+        f"Use the OpenAI-compatible address instead: base URL "
+        f"{request.scheme}://{request.host}/v1 "
+        f"(/v1/chat/completions, /v1/completions, /v1/embeddings).")},
+        status=403)
 
 
 # --------------------------------------------------------------------------
@@ -223,6 +236,8 @@ async def forward(request, body):
     try:
         async with session.request(request.method, url, headers=headers,
                                    data=body or None) as up:
+            if up.status == 403 and request.path.startswith("/api/"):
+                return ollama_format_refused(request)
             resp = web.StreamResponse(status=up.status, reason=up.reason)
             for k, v in up.headers.items():
                 if k.lower() not in DROP_RESPONSE_HEADERS:
@@ -238,7 +253,11 @@ async def forward(request, body):
     except (ClientError, asyncio.TimeoutError) as e:
         log.error("Upstream error on %s: %r", request.path, e)
         if resp is not None and resp.prepared:
-            return resp          # already streaming; nothing more we can send
+            # Already streaming: cut the connection so the client sees an
+            # error rather than a short answer that looks complete.
+            if request.transport is not None:
+                request.transport.close()
+            return resp
         return web.json_response({"error": f"upstream error: {e!r}"},
                                  status=502)
 
@@ -289,7 +308,10 @@ def main():
              cfg["options"] or "{}", cfg["overrides"] or "{}")
     web.run_app(make_app(cfg), host=cfg["host"], port=cfg["port"],
                 access_log=log if cfg["access_log"] else None,
-                print=None)
+                print=None,
+                # Drop the upstream request when the client gives up, so
+                # abandoned work does not hold a place in the gateway's line.
+                handler_cancellation=True)
 
 
 if __name__ == "__main__":
